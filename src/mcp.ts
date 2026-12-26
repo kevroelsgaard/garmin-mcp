@@ -172,17 +172,26 @@ function buildServer(env: Env): McpServer {
     "get_activity_records",
     {
       description:
-        "Per-second samples of one activity from its original FIT file (heart rate, speed, distance, cadence, power, altitude, temperature…), as a table of columns and rows. GPS positions are removed. Use every_seconds to thin long activities and fields to pick columns.",
+        "Per-second samples of one activity from its original FIT file (heart rate, speed, distance, cadence, power, altitude, temperature…), as a table of columns and rows; column t = seconds from the start. GPS positions are removed. The whole window is always returned: if it is too big, sampling widens (samplingNote). For full 1 Hz, narrow it with start_seconds/end_seconds or pick fewer fields.",
       inputSchema: {
         activityId,
         every_seconds: z.number().int().min(1).max(600).default(1).describe("Keep one row every N seconds (default 1)"),
         fields: z.array(z.string()).optional().describe("Columns to return, e.g. [\"heartRate\",\"enhancedSpeed\",\"distance\"]. Omit for all."),
+        start_seconds: z.number().int().min(0).optional().describe("Window start, seconds from activity start"),
+        end_seconds: z.number().int().min(0).optional().describe("Window end, seconds from activity start"),
       },
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
-    (async (args: { activityId: string | number; every_seconds?: number; fields?: string[] }) => {
+    (async (args: { activityId: string | number; every_seconds?: number; fields?: string[]; start_seconds?: number; end_seconds?: number }) => {
       try {
-        return result(records(await loadFit(args.activityId), args.every_seconds ?? 1, args.fields));
+        return result(
+          records(await loadFit(args.activityId), {
+            every: args.every_seconds ?? 1,
+            fields: args.fields,
+            startSeconds: args.start_seconds,
+            endSeconds: args.end_seconds,
+          }),
+        );
       } catch (err) {
         return failure(err);
       }

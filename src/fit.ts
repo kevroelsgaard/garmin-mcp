@@ -72,47 +72,113 @@ export function clean(m: Mesg): Mesg {
   return out;
 }
 
-/** Laps with their pool lengths nested by time, plus sessions and device/file info. */
+const ms = (v: unknown) => (v instanceof Date ? v.getTime() : typeof v === "string" ? Date.parse(v) : NaN);
+const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+
+/**
+ * Laps with their pool lengths nested, plus sessions and device info.
+ * Lengths are matched to laps by the lap's firstLengthIndex/numLengths (what the watch writes);
+ * laps without those fields fall back to the lap's time window (startTime + totalElapsedTime).
+ * Lengths that match no lap are returned in unassignedLengths, never dropped.
+ */
 export function structure(msgs: FitMessages) {
-  const lengths = (msgs.lengthMesgs ?? []).map(clean);
+  const rawLengths = msgs.lengthMesgs ?? [];
+  const lengths = rawLengths.map((len, i) => ({ length: i + 1, ...clean(len) }));
+  const used = new Set<number>();
+
   const laps = (msgs.lapMesgs ?? []).map((lap, i) => {
-    const l = clean(lap);
-    const start = lap.startTime instanceof Date ? lap.startTime.getTime() : NaN;
-    const end = lap.timestamp instanceof Date ? lap.timestamp.getTime() : NaN;
-    const own = lengths.filter((len) => {
-      const t = Date.parse(String(len.startTime));
-      return t >= start && t < end + 1000;
-    });
-    return { lap: i + 1, ...l, ...(own.length ? { lengths: own } : {}) };
+    const first = num(lap.firstLengthIndex);
+    const count = num(lap.numLengths);
+    let idx: number[] = [];
+    if (first !== undefined && count !== undefined && count > 0) {
+      idx = Array.from({ length: count }, (_, k) => first + k).filter((k) => k < lengths.length);
+    } else if (count !== 0) {
+      const start = ms(lap.startTime);
+      const dur = num(lap.totalElapsedTime);
+      const end = dur !== undefined ? start + dur * 1000 : ms(lap.timestamp);
+      if (Number.isFinite(start) && Number.isFinite(end) && end > start) {
+        idx = rawLengths
+          .map((len, k) => [k, ms(len.startTime)] as const)
+          .filter(([, t]) => t >= start - 500 && t < end - 500)
+          .map(([k]) => k);
+      }
+    }
+    idx.forEach((k) => used.add(k));
+    const own = idx.map((k) => lengths[k]);
+    return { lap: i + 1, ...clean(lap), ...(own.length ? { lengths: own } : {}) };
   });
+
+  const unassigned = lengths.filter((_, k) => !used.has(k));
   return {
     sessions: (msgs.sessionMesgs ?? []).map(clean),
     laps,
     lengthCount: lengths.length,
-    unassignedLengths: laps.some((l) => "lengths" in l) ? undefined : lengths.length ? lengths : undefined,
-    events: (msgs.eventMesgs ?? []).map(clean),
+    assignedLengthCount: used.size,
+    ...(unassigned.length ? { unassignedLengths: unassigned } : {}),
     device: (msgs.deviceInfoMesgs ?? []).slice(0, 1).map(clean),
   };
 }
 
-/** Per-second records as a compact table, optionally thinned to one row every `every` seconds. */
-export function records(msgs: FitMessages, every = 1, fields?: string[]) {
+export interface RecordOptions {
+  every?: number; // seconds between rows
+  fields?: string[]; // columns to keep (elapsed seconds "t" is always first)
+  startSeconds?: number; // window start, seconds from activity start
+  endSeconds?: number; // window end, seconds from activity start
+  maxChars?: number; // output budget; sampling widens instead of cutting the end
+}
+
+/**
+ * Per-second records as a compact table. Column "t" is seconds since the first record.
+ * If the table would exceed maxChars, the interval widens (samplingNote says so) so the
+ * whole window is always covered; use startSeconds/endSeconds for full 1 Hz on a slice.
+ */
+export function records(msgs: FitMessages, opts: RecordOptions = {}) {
   const recs = msgs.recordMesgs ?? [];
-  const rows: Mesg[] = [];
-  let last = -Infinity;
+  const t0 = recs.length ? ms(recs[0].timestamp) : NaN;
+  const lo = opts.startSeconds ?? 0;
+  const hi = opts.endSeconds ?? Infinity;
+
+  const windowed: Mesg[] = [];
   for (const r of recs) {
-    const t = r.timestamp instanceof Date ? r.timestamp.getTime() / 1000 : NaN;
-    if (Number.isFinite(t) && t - last < every) continue;
-    last = t;
-    rows.push(clean(r));
+    const t = Math.round((ms(r.timestamp) - t0) / 1000);
+    if (!(t >= lo && t <= hi)) continue;
+    const row = clean(r);
+    delete row.timestamp;
+    windowed.push({ t, ...row });
   }
-  const columns = fields?.length
-    ? ["timestamp", ...fields.filter((f) => f !== "timestamp")]
-    : [...new Set(rows.flatMap((r) => Object.keys(r)))];
+  const columns = opts.fields?.length
+    ? ["t", ...opts.fields.filter((f) => f !== "t" && f !== "timestamp")]
+    : ["t", ...new Set(windowed.flatMap((r) => Object.keys(r)).filter((k) => k !== "t"))];
+
+  const build = (every: number) => {
+    const rows: unknown[][] = [];
+    let last = -Infinity;
+    for (const r of windowed) {
+      const t = r.t as number;
+      if (t - last < every) continue;
+      last = t;
+      rows.push(columns.map((c) => r[c] ?? null));
+    }
+    return rows;
+  };
+
+  const requested = Math.max(1, opts.every ?? 1);
+  const budget = opts.maxChars ?? 150_000;
+  let every = requested;
+  let rows = build(every);
+  while (JSON.stringify(rows).length > budget && every < 3600) {
+    every = Math.ceil(every * 1.5);
+    rows = build(every);
+  }
   return {
     columns,
+    startTime: Number.isFinite(t0) ? new Date(t0).toISOString() : undefined,
+    everySeconds: every,
+    ...(every !== requested
+      ? { samplingNote: `Widened from ${requested}s to ${every}s to fit the response. Use start_seconds/end_seconds or fewer fields for full resolution.` }
+      : {}),
     rowCount: rows.length,
     totalRecords: recs.length,
-    rows: rows.map((r) => columns.map((c) => r[c] ?? null)),
+    rows,
   };
 }
