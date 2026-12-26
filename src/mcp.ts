@@ -3,7 +3,8 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import { z } from "zod";
 import type { Env, Props } from "./env";
 import { allowedLogin } from "./env";
-import { garminGet, GarminError, type Query } from "./garmin";
+import { decodeFit, extractFit, records, structure } from "./fit";
+import { garminGet, garminGetBytes, GarminError, type Query } from "./garmin";
 import { chunkRange, daySpan, MAX_CHUNK_DAYS, MAX_RANGE_DAYS, mergeChunks } from "./ranges";
 
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD");
@@ -144,6 +145,59 @@ function buildServer(env: Env): McpServer {
 
   tool("get_profile_settings", "Profile settings: units, time zone, height, weight, etc.", {},
     () => ["/userprofile-service/userprofile/settings"]);
+
+  // ---- Row-level data from the activity's original .FIT file ----
+  const activityId = z.union([z.number().int(), z.string().regex(/^\d+$/)]).describe("Activity ID (from search_activities)");
+  const loadFit = async (id: string | number) =>
+    decodeFit(await extractFit(await garminGetBytes(env, `/download-service/files/activity/${id}`)));
+
+  server.registerTool(
+    "get_activity_laps",
+    {
+      description:
+        "Row-level structure of one activity from its original FIT file: sessions, every lap (time, distance, speed, HR, cadence, strokes…) and, for pool swims, every length nested in its lap (time, strokes, stroke type, active/idle). Use this for intervals, reps and splits.",
+      inputSchema: { activityId },
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    (async (args: { activityId: string | number }) => {
+      try {
+        return result(structure(await loadFit(args.activityId)));
+      } catch (err) {
+        return failure(err);
+      }
+    }) as never,
+  );
+
+  server.registerTool(
+    "get_activity_records",
+    {
+      description:
+        "Per-second samples of one activity from its original FIT file (heart rate, speed, distance, cadence, power, altitude, temperature…), as a table of columns and rows. GPS positions are removed. Use every_seconds to thin long activities and fields to pick columns.",
+      inputSchema: {
+        activityId,
+        every_seconds: z.number().int().min(1).max(600).default(1).describe("Keep one row every N seconds (default 1)"),
+        fields: z.array(z.string()).optional().describe("Columns to return, e.g. [\"heartRate\",\"enhancedSpeed\",\"distance\"]. Omit for all."),
+      },
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    (async (args: { activityId: string | number; every_seconds?: number; fields?: string[] }) => {
+      try {
+        return result(records(await loadFit(args.activityId), args.every_seconds ?? 1, args.fields));
+      } catch (err) {
+        return failure(err);
+      }
+    }) as never,
+  );
+
+  tool(
+    "garmin_get",
+    "Read-only GET on any Garmin Connect Personal API path, for data no other tool covers (see Garmin's Personal API docs). Example: /activity-service/activity/123/splits",
+    {
+      path: z.string().regex(/^\/[A-Za-z0-9._~\-\/]*$/).refine((p) => !p.split("/").includes(".."), "No '..' segments").describe("API path starting with /"),
+      query: z.record(z.string(), z.union([z.string(), z.number()])).optional().describe("Query parameters"),
+    },
+    (a) => [a.path, a.query],
+  );
 
   return server;
 }
